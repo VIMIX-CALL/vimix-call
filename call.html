@@ -99,8 +99,18 @@
     const bannerTitle = document.getElementById("bannerTitle");
     const bannerSub = document.getElementById("bannerSub");
 
-    let cfgVcamHint = params.get("vcam") || (isVimixMode ? "VIMIX Video" : "");
-    let cfgAudioMode = (params.get("audio") || (isVimixMode ? "pcm" : "mic")).toLowerCase(); // pcm | none | mic
+    function normalizeCamHint(h) {
+      const s = (h || "").trim();
+      if (!s) return "";
+      const low = s.toLowerCase();
+      if (low === "auto" || low.startsWith("auto (")) return "";
+      return s;
+    }
+
+    let cfgVcamHint = params.has("vcam")
+      ? normalizeCamHint(params.get("vcam"))
+      : (isVimixMode ? "VIMIX Video" : "");
+    let cfgAudioMode = (params.get("audio") || (isVimixMode ? "pcm" : "mic")).toLowerCase();
 
     // Trạng thái chiều Gửi
     let sendPc = null;
@@ -110,9 +120,10 @@
     let sendActive = false;
     let currentSendRoom = "";
     let sendStateText = "off";
+    let activeCamLabel = cfgVcamHint;
     let lastHandledReq = 0;
 
-    // Bộ nhận Direct PCM từ VIMIX (không dùng cáp ảo)
+    // Bộ nhận Direct PCM từ VIMIX (không qua cáp ảo)
     let pcmCtx = null;
     let pcmNode = null;
     let pcmDest = null;
@@ -130,6 +141,10 @@
 
     function sanitizeRoom(v) {
       return (v || "").trim().replace(/[^a-zA-Z0-9_-]/g, "");
+    }
+
+    function sleep(ms) {
+      return new Promise(r => setTimeout(r, ms));
     }
 
     function updateUiState() {
@@ -151,13 +166,18 @@
 
       try {
         if (window.chrome && window.chrome.webview) {
+          const camLabels = Array.from(camSelect.options)
+            .map(o => (o.textContent || "").trim())
+            .filter(lb => lb && !/^Camera \d+$/i.test(lb));
           window.chrome.webview.postMessage("VCALL|" + JSON.stringify({
             sending: sendActive,
             receiving: recvActive,
             sendRoom: currentSendRoom || sanitizeRoom(sendRoomInput.value),
             recvRoom: currentRecvRoom || sanitizeRoom(recvRoomInput.value),
             sendState: sendStateText,
-            recvState: recvStateText
+            recvState: recvStateText,
+            activeCam: activeCamLabel || cfgVcamHint || "",
+            cameras: camLabels
           }));
         }
       } catch {}
@@ -292,18 +312,29 @@
       });
     }
 
+    function matchCamera(devs, hint) {
+      const h = normalizeCamHint(hint).toLowerCase();
+      if (!h) return null;
+      const cams = devs.filter(d => d.kind === "videoinput");
+      return cams.find(d => (d.label || "").trim().toLowerCase() === h)
+          || cams.find(d => (d.label || "").toLowerCase().includes(h))
+          || null;
+    }
+
     async function ensureDevices(needVideoPerm, needAudioPerm) {
       let devs = await navigator.mediaDevices.enumerateDevices();
-      const hasLabels = devs.some(d => d.label && d.label.trim().length > 0);
+      const hasLabels = devs.some(d => d.kind === "videoinput" && d.label && d.label.trim().length > 0);
       if (!hasLabels && (needVideoPerm || needAudioPerm)) {
         try {
           const tmp = await navigator.mediaDevices.getUserMedia({ video: !!needVideoPerm, audio: !!needAudioPerm });
           tmp.getTracks().forEach(t => t.stop());
+          await sleep(150);
         } catch {
           if (needVideoPerm) {
             try {
               const tmpV = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
               tmpV.getTracks().forEach(t => t.stop());
+              await sleep(150);
             } catch {}
           }
         }
@@ -334,12 +365,6 @@
       if (prevMic && [...micSelect.options].some(o => o.value === prevMic)) micSelect.value = prevMic;
       else if (micSelect.options.length > 1) micSelect.selectedIndex = 1;
       return devs;
-    }
-
-    function matchCamera(devs, hint) {
-      const h = (hint || "").trim().toLowerCase();
-      if (!h) return null;
-      return devs.find(d => d.kind === "videoinput" && (d.label || "").toLowerCase().includes(h)) || null;
     }
 
     function clearSendPeerOnly() {
@@ -436,7 +461,7 @@
     async function startSend(overrideRoom, overrideVcam, overrideAudioMode) {
       stopSend(true);
       if (typeof overrideRoom === "string") sendRoomInput.value = overrideRoom;
-      if (typeof overrideVcam === "string") cfgVcamHint = overrideVcam;
+      if (typeof overrideVcam === "string") cfgVcamHint = normalizeCamHint(overrideVcam);
       if (typeof overrideAudioMode === "string") {
         cfgAudioMode = overrideAudioMode.toLowerCase();
         pcmAudioEnabled = cfgAudioMode !== "none";
@@ -469,7 +494,7 @@
             camId = hitCam.deviceId;
             camSelect.value = camId;
           } else if (isVimixMode) {
-            sendStateText = "chưa thấy " + cfgVcamHint + " (hãy bật External/VirtualCam)";
+            sendStateText = "chưa thấy " + cfgVcamHint;
             updateUiState();
             return false;
           }
@@ -489,7 +514,10 @@
 
         sendStream = await navigator.mediaDevices.getUserMedia({ video: videoConstraint, audio: audioConstraint });
         const vTrack = sendStream.getVideoTracks()[0];
-        if (vTrack && "contentHint" in vTrack) vTrack.contentHint = "motion";
+        if (vTrack) {
+          if ("contentHint" in vTrack) vTrack.contentHint = "motion";
+          if (vTrack.label) activeCamLabel = vTrack.label;
+        }
 
         if (!recvActive && !isVimixMode) {
           stageVideo.muted = true;
@@ -501,7 +529,6 @@
         lastHandledReq = Date.now();
         await publishSendOffer(roomId, pcmTrack);
 
-        // Cho phép đầu nhận F5/kết nối lại mà không cần bấm gửi lại
         sendReqRef = db.ref("rooms/" + roomId + "/req");
         sendReqRef.on("value", snap => {
           const ts = Number(snap.val() || 0);
@@ -514,6 +541,64 @@
       } catch (err) {
         stopSend(true);
         sendStateText = "lỗi: " + (err && err.message ? err.message : err);
+        updateUiState();
+        return false;
+      }
+    }
+
+    // Đổi Camera trực tiếp khi đang phát (không ngắt kết nối P2P)
+    async function setCamera(newCamHint) {
+      cfgVcamHint = normalizeCamHint(newCamHint);
+      if (!sendActive) {
+        activeCamLabel = cfgVcamHint;
+        await ensureDevices(false, false).catch(() => {});
+        updateUiState();
+        return true;
+      }
+      try {
+        const devs = await ensureDevices(true, false);
+        let camId = "";
+        if (cfgVcamHint) {
+          const hit = matchCamera(devs, cfgVcamHint);
+          if (!hit) {
+            sendStateText = "chưa thấy " + cfgVcamHint;
+            updateUiState();
+            return false;
+          }
+          camId = hit.deviceId;
+          camSelect.value = camId;
+        } else if (camSelect.value) {
+          camId = camSelect.value;
+        }
+
+        const videoConstraint = camId
+          ? { deviceId: { exact: camId }, width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 30 } }
+          : { width: { ideal: 1280 }, height: { ideal: 720 } };
+
+        const newVidStream = await navigator.mediaDevices.getUserMedia({ video: videoConstraint, audio: false });
+        const newTrack = newVidStream.getVideoTracks()[0];
+        if (!newTrack) return false;
+        if ("contentHint" in newTrack) newTrack.contentHint = "motion";
+        if (newTrack.label) activeCamLabel = newTrack.label;
+
+        const sender = sendPc ? sendPc.getSenders().find(s => s.track && s.track.kind === "video") : null;
+        if (sender && typeof sender.replaceTrack === "function") {
+          await sender.replaceTrack(newTrack);
+          if (sendStream) {
+            sendStream.getVideoTracks().forEach(old => {
+              sendStream.removeTrack(old);
+              try { old.stop(); } catch {}
+            });
+            sendStream.addTrack(newTrack);
+          }
+          updateUiState();
+          return true;
+        }
+
+        newTrack.stop();
+        return await startSend(currentSendRoom, cfgVcamHint, cfgAudioMode);
+      } catch (err) {
+        sendStateText = "lỗi đổi cam: " + (err && err.message ? err.message : err);
         updateUiState();
         return false;
       }
@@ -543,7 +628,6 @@
       const roomRef = db.ref("rooms/" + roomId);
       let staleOfferSdp = "";
 
-      // Nếu phòng đã có answer cũ (đầu nhận F5), yêu cầu đầu gửi cấp offer mới
       try {
         const initSnap = await roomRef.once("value");
         const initVal = initSnap.val();
@@ -625,11 +709,14 @@
       updateUiState();
     }
 
-    // Cầu nối điều khiển từ nút C# ngay trong app VIMIX
+    // Cầu nối điều khiển từ các nút C# ngay trong app VIMIX
     window.vimixCall = {
       startSend,
       stopSend: () => stopSend(false),
-      toggleSend: (roomId) => sendActive ? (stopSend(false), false) : startSend(typeof roomId === "string" ? roomId : undefined),
+      toggleSend: (roomId, vcamHint) => sendActive
+        ? (stopSend(false), false)
+        : startSend(typeof roomId === "string" ? roomId : undefined, typeof vcamHint === "string" ? vcamHint : undefined),
+      setCamera,
       startRecv,
       stopRecv: () => stopRecv(false),
       toggleRecv: (roomId) => recvActive ? (stopRecv(false), false) : startRecv(typeof roomId === "string" ? roomId : undefined),
@@ -646,13 +733,18 @@
         sendRoom: currentSendRoom || sanitizeRoom(sendRoomInput.value),
         recvRoom: currentRecvRoom || sanitizeRoom(recvRoomInput.value),
         sendState: sendStateText,
-        recvState: recvStateText
+        recvState: recvStateText,
+        activeCam: activeCamLabel
       })
     };
 
     btnSend.onclick = () => sendActive ? stopSend(false) : startSend();
     btnRecv.onclick = () => recvActive ? stopRecv(false) : startRecv();
     btnStop.onclick = stopAll;
+    camSelect.onchange = () => {
+      const opt = camSelect.options[camSelect.selectedIndex];
+      if (opt) setCamera(opt.textContent);
+    };
     window.addEventListener("beforeunload", stopAll);
 
     (async () => {
@@ -670,7 +762,7 @@
                           (isVimixMode && params.get("ui") !== "1") ||
                           (legacyRole === "play" && params.get("ui") !== "1");
       if (hideToolbar) toolbar.classList.add("hidden");
-      else await ensureDevices(false, false).catch(() => {});
+      await ensureDevices(false, false).catch(() => {});
 
       const autoRecv = params.get("autorecv") !== "0" && !!initRecv;
       const autoSend = params.get("autosend") !== "0" && !!initSend && (isVimixMode || legacyRole === "send" || params.get("autosend") === "1");
