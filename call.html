@@ -131,6 +131,8 @@
     let sendReqRef = null;
     let sendActive = false;
     let currentSendRoom = "";
+    let activeSendSignalRoom = "";
+    let sendOnDiscObj = null;
     let sendStateText = "off";
     let activeCamLabel = cfgVcamHint;
     let lastHandledReq = 0;
@@ -154,9 +156,12 @@
     // Trạng thái chiều Nhận
     let recvPc = null;
     let recvOfferRef = null;
+    let recvSenderStatusRef = null;
     let recvOfferCandRef = null;
     let recvActive = false;
     let currentRecvRoom = "";
+    let activeRecvSignalRoom = "";
+    let recvOnDiscObj = null;
     let recvStateText = "off";
     let lastOfferSdp = "";
     let lastOfferTs = 0;
@@ -168,10 +173,11 @@
     let lastReqSentAt = 0;
     let lastRecvOfferHandledAt = 0;
 
-    // Trạng thái kết nối Firebase & thiết bị
+    // Trạng thái kết nối Firebase, thiết bị & vòng đời trang
     let fbConnected = false;
     let fbWasConnected = false;
     let deviceChangeTimer = null;
+    let pageUnloading = false;
 
     function sanitizeRoom(v) {
       return (v || "").trim().replace(/[^a-zA-Z0-9_-]/g, "");
@@ -412,6 +418,75 @@
       return devs;
     }
 
+    // ==================== FIREBASE ONDISCONNECT ====================
+
+    function armSendOnDisconnect(roomId) {
+      if (!roomId) return Promise.resolve();
+      if (sendOnDiscObj && activeSendSignalRoom && activeSendSignalRoom !== roomId) {
+        try { sendOnDiscObj.cancel().catch(() => {}); } catch {}
+        sendOnDiscObj = null;
+      }
+      activeSendSignalRoom = roomId;
+      sendOnDiscObj = db.ref("rooms/" + roomId).onDisconnect();
+      return sendOnDiscObj.update({
+        senderStatus: null,
+        offer: null,
+        offerCandidates: null
+      }).catch(() => {});
+    }
+
+    function cleanupSendSignal(isUnloading) {
+      const roomToClean = activeSendSignalRoom;
+      activeSendSignalRoom = "";
+      const onDisc = sendOnDiscObj;
+      sendOnDiscObj = null;
+
+      if (roomToClean) {
+        db.ref("rooms/" + roomToClean).update({
+          senderStatus: null,
+          offer: null,
+          offerCandidates: null
+        }).catch(() => {});
+      }
+      // Khi tắt trang, giữ nguyên onDisconnect trên server phòng trường hợp tiến trình bị đóng đột ngột
+      if (!isUnloading && onDisc) {
+        try { onDisc.cancel().catch(() => {}); } catch {}
+      }
+    }
+
+    function armRecvOnDisconnect(roomId) {
+      if (!roomId) return Promise.resolve();
+      if (recvOnDiscObj && activeRecvSignalRoom && activeRecvSignalRoom !== roomId) {
+        try { recvOnDiscObj.cancel().catch(() => {}); } catch {}
+        recvOnDiscObj = null;
+      }
+      activeRecvSignalRoom = roomId;
+      recvOnDiscObj = db.ref("rooms/" + roomId).onDisconnect();
+      return recvOnDiscObj.update({
+        recvStatus: null,
+        answer: null,
+        answerCandidates: null
+      }).catch(() => {});
+    }
+
+    function cleanupRecvSignal(isUnloading) {
+      const roomToClean = activeRecvSignalRoom;
+      activeRecvSignalRoom = "";
+      const onDisc = recvOnDiscObj;
+      recvOnDiscObj = null;
+
+      if (roomToClean) {
+        db.ref("rooms/" + roomToClean).update({
+          recvStatus: null,
+          answer: null,
+          answerCandidates: null
+        }).catch(() => {});
+      }
+      if (!isUnloading && onDisc) {
+        try { onDisc.cancel().catch(() => {}); } catch {}
+      }
+    }
+
     // ==================== CHIỀU GỬI (SEND) ====================
 
     function clearSendTimers() {
@@ -438,7 +513,8 @@
       }
     }
 
-    function stopSend(silent) {
+    function stopSend(silent, isUnloading) {
+      const unloading = isUnloading === true;
       sendEpoch++;
       sendActive = false;
       sendPublishing = false;
@@ -447,6 +523,7 @@
       clearSendTimers();
       clearSendPeerOnly();
       if (sendReqRef) { try { sendReqRef.off(); } catch {} sendReqRef = null; }
+      cleanupSendSignal(unloading);
       if (sendStream) {
         try {
           sendStream.getTracks().forEach(t => {
@@ -458,7 +535,7 @@
         sendStream = null;
       }
       sendStateText = "off";
-      if (!silent) updateUiState();
+      if (!silent && !unloading) updateUiState();
     }
 
     function isSendStreamHealthy() {
@@ -579,7 +656,7 @@
       return null;
     }
 
-    async function publishSendOffer(roomId) {
+    async function publishSendOffer(roomId, waitingText) {
       if (!sendActive || !roomId) return;
       if (!isSendStreamHealthy()) {
         scheduleSendReconnect("mất nguồn phát", true);
@@ -668,11 +745,17 @@
         await pc.setLocalDescription(offer);
         if (!sendActive || myEpoch !== sendEpoch || sendPc !== pc) return;
 
+        // Đăng ký onDisconnect trước khi ghi offer lên Firebase
+        await armSendOnDisconnect(roomId);
+        if (!sendActive || myEpoch !== sendEpoch || sendPc !== pc) return;
+
         const offerTs = Date.now();
-        // Ghi offer và xóa sạch answer/candidates cũ trong cùng 1 lệnh update nguyên tử
+        // Ghi offer + senderStatus và xóa sạch phiên cũ trong 1 lệnh update nguyên tử
         await roomRef.update({
+          senderStatus: { alive: true, ts: offerTs },
           offer: { type: offer.type, sdp: offer.sdp, ts: offerTs },
           answer: null,
+          recvStatus: null,
           offerCandidates: null,
           answerCandidates: null
         });
@@ -686,7 +769,32 @@
         // Đệm remote ICE candidates chờ setRemoteDescription hoàn tất
         let answered = false;
         let remoteDescSet = false;
+        let sawRecvStatus = false;
         const pendingRemoteCands = [];
+
+        // Theo dõi đầu Nhận thoát trang đột ngột qua recvStatus (onDisconnect / pagehide)
+        const recvStatusRef = roomRef.child("recvStatus");
+        recvStatusRef.on("value", snap => {
+          if (!sendActive || myEpoch !== sendEpoch || sendPc !== pc) return;
+          const st = snap.val();
+          if (st && st.alive) {
+            sawRecvStatus = true;
+            return;
+          }
+          if (!st && sawRecvStatus && (answered || isPcConnected(pc))) {
+            sawRecvStatus = false;
+            clearSendPeerOnly();
+            sendStateText = "đầu nhận đã tắt - chờ nhận mới";
+            updateUiState();
+            const reEpoch = sendEpoch;
+            setTimeout(() => {
+              if (sendActive && reEpoch === sendEpoch && currentSendRoom === roomId) {
+                publishSendOffer(roomId, "đầu nhận đã tắt - chờ nhận mới").catch(() => {});
+              }
+            }, 250);
+          }
+        });
+        sendOfferRefs.push(recvStatusRef);
 
         const ansRef = roomRef.child("answer");
         ansRef.on("value", async snap => {
@@ -738,7 +846,7 @@
         });
         sendOfferRefs.push(ansCandRef);
 
-        sendStateText = "đang chờ nhận";
+        sendStateText = waitingText || "đang chờ nhận";
         updateUiState();
       } catch (err) {
         if (sendActive && myEpoch === sendEpoch) {
@@ -843,7 +951,7 @@
     }
 
     async function startSend(overrideRoom, overrideVcam, overrideAudioMode) {
-      stopSend(true);
+      stopSend(true, false);
       if (typeof overrideRoom === "string") sendRoomInput.value = overrideRoom;
       if (typeof overrideVcam === "string") cfgVcamHint = normalizeCamHint(overrideVcam);
       if (typeof overrideAudioMode === "string") {
@@ -947,19 +1055,22 @@
       }
     }
 
-    function stopRecv(silent) {
+    function stopRecv(silent, isUnloading) {
+      const unloading = isUnloading === true;
       recvEpoch++;
       recvActive = false;
       if (recvWatchdogTimer) { clearInterval(recvWatchdogTimer); recvWatchdogTimer = null; }
       clearRecvPeerOnly();
       if (recvOfferRef) { try { recvOfferRef.off(); } catch {} recvOfferRef = null; }
+      if (recvSenderStatusRef) { try { recvSenderStatusRef.off(); } catch {} recvSenderStatusRef = null; }
+      cleanupRecvSignal(unloading);
       lastOfferSdp = "";
       lastOfferTs = 0;
       lastReqSentAt = 0;
       lastRecvOfferHandledAt = 0;
       if (stageVideo.srcObject && stageVideo.srcObject !== sendStream) stageVideo.srcObject = null;
       recvStateText = "off";
-      if (!silent) updateUiState();
+      if (!silent && !unloading) updateUiState();
     }
 
     function startRecvStatsWatchdog(pc, myEpoch) {
@@ -1054,7 +1165,7 @@
     }
 
     async function startRecv(overrideRoom) {
-      stopRecv(true);
+      stopRecv(true, false);
       if (typeof overrideRoom === "string") recvRoomInput.value = overrideRoom;
 
       const roomId = sanitizeRoom(recvRoomInput.value);
@@ -1077,6 +1188,30 @@
 
       const roomRef = db.ref("rooms/" + roomId);
       let staleOfferSdp = "";
+      let sawSenderStatus = false;
+
+      function handleRemoteSenderOffline() {
+        if (!recvActive || currentRecvRoom !== roomId) return;
+        const hadActiveMedia = !!recvPc || !!lastOfferSdp ||
+          (stageVideo.srcObject && stageVideo.srcObject !== sendStream);
+        sawSenderStatus = false;
+        staleOfferSdp = "";
+        lastOfferSdp = "";
+        lastOfferTs = 0;
+        lastRecvOfferHandledAt = 0;
+        if (hadActiveMedia) {
+          recvEpoch++;
+          clearRecvPeerOnly();
+          cleanupRecvSignal(false);
+          if (stageVideo.srcObject && stageVideo.srcObject !== sendStream) {
+            stageVideo.srcObject = null;
+          }
+          recvStateText = "đầu phát đã tắt - chờ phòng " + roomId;
+        } else {
+          recvStateText = "chờ phòng " + roomId;
+        }
+        updateUiState();
+      }
 
       try {
         const initSnap = await roomRef.once("value");
@@ -1090,6 +1225,18 @@
       } catch {}
 
       if (!recvActive || startEpoch !== recvEpoch) return false;
+
+      // Theo dõi trạng thái online của đầu Gửi (phát hiện tắt web tức thì qua onDisconnect/pagehide)
+      recvSenderStatusRef = roomRef.child("senderStatus");
+      recvSenderStatusRef.on("value", snap => {
+        if (!recvActive || currentRecvRoom !== roomId) return;
+        const st = snap.val();
+        if (st && st.alive) {
+          sawSenderStatus = true;
+        } else if (sawSenderStatus) {
+          handleRemoteSenderOffline();
+        }
+      });
 
       // Watchdog định kỳ: nếu chiều Nhận chưa connected thì gửi req nhắc đầu Gửi
       recvWatchdogTimer = setInterval(() => {
@@ -1107,11 +1254,10 @@
 
       recvOfferRef = roomRef.child("offer");
       recvOfferRef.on("value", async snap => {
-        if (!recvActive) return;
+        if (!recvActive || currentRecvRoom !== roomId) return;
         const offer = snap.val();
         if (!offer || !offer.sdp) {
-          recvStateText = "chờ phòng " + roomId;
-          updateUiState();
+          handleRemoteSenderOffline();
           return;
         }
 
@@ -1212,7 +1358,15 @@
           await pc.setLocalDescription(answer);
           if (!recvActive || myEpoch !== recvEpoch || recvPc !== pc) return;
 
-          await roomRef.child("answer").set({ type: answer.type, sdp: answer.sdp, ts: Date.now() });
+          // Đăng ký onDisconnect cho chiều Nhận trước khi ghi answer + recvStatus
+          await armRecvOnDisconnect(roomId);
+          if (!recvActive || myEpoch !== recvEpoch || recvPc !== pc) return;
+
+          const ansTs = Date.now();
+          await roomRef.update({
+            answer: { type: answer.type, sdp: answer.sdp, ts: ansTs },
+            recvStatus: { alive: true, ts: ansTs }
+          });
           if (!recvActive || myEpoch !== recvEpoch || recvPc !== pc) return;
 
           recvOfferCandRef = roomRef.child("offerCandidates");
@@ -1249,13 +1403,31 @@
     // ==================== GIÁM SÁT MẠNG, FIREBASE & THIẾT BỊ ====================
 
     function recoverUnhealthyLinks(reason) {
-      if (sendActive && currentSendRoom && !isPcConnected(sendPc)) {
-        sendRetryCount = 0;
-        if (sendRetryTimer) { clearTimeout(sendRetryTimer); sendRetryTimer = null; }
-        scheduleSendReconnect(reason, !isSendStreamHealthy());
+      if (sendActive && currentSendRoom) {
+        if (!isPcConnected(sendPc)) {
+          sendRetryCount = 0;
+          if (sendRetryTimer) { clearTimeout(sendRetryTimer); sendRetryTimer = null; }
+          scheduleSendReconnect(reason, !isSendStreamHealthy());
+        } else {
+          // Phục hồi onDisconnect sau khi Firebase vừa nối lại
+          armSendOnDisconnect(currentSendRoom);
+          db.ref("rooms/" + currentSendRoom + "/offer").once("value").then(snap => {
+            if (!sendActive || !currentSendRoom) return;
+            if (!snap.val()) {
+              publishSendOffer(currentSendRoom).catch(() => {});
+            } else {
+              db.ref("rooms/" + currentSendRoom + "/senderStatus").set({ alive: true, ts: Date.now() }).catch(() => {});
+            }
+          }).catch(() => {});
+        }
       }
-      if (recvActive && currentRecvRoom && !isPcConnected(recvPc)) {
-        requestNewOffer(reason, true);
+      if (recvActive && currentRecvRoom) {
+        if (!isPcConnected(recvPc)) {
+          requestNewOffer(reason, true);
+        } else {
+          armRecvOnDisconnect(currentRecvRoom);
+          db.ref("rooms/" + currentRecvRoom + "/recvStatus").set({ alive: true, ts: Date.now() }).catch(() => {});
+        }
       }
     }
 
@@ -1265,6 +1437,9 @@
       if (connected) {
         if (fbWasConnected) {
           setTimeout(() => recoverUnhealthyLinks("mạng ổn định lại"), 800);
+        } else {
+          if (sendActive && activeSendSignalRoom) armSendOnDisconnect(activeSendSignalRoom);
+          if (recvActive && activeRecvSignalRoom) armRecvOnDisconnect(activeRecvSignalRoom);
         }
         fbWasConnected = true;
       } else if (fbWasConnected) {
@@ -1301,23 +1476,34 @@
       });
     }
 
-    function stopAll() {
-      stopSend(true);
-      stopRecv(true);
-      updateUiState();
+    function stopAll(isUnloading) {
+      const unloading = isUnloading === true;
+      stopSend(true, unloading);
+      stopRecv(true, unloading);
+      if (!unloading) updateUiState();
     }
+
+    function handlePageUnload() {
+      if (pageUnloading) return;
+      pageUnloading = true;
+      stopAll(true);
+    }
+
+    window.addEventListener("pagehide", handlePageUnload);
+    window.addEventListener("beforeunload", handlePageUnload);
+    window.addEventListener("pageshow", () => { pageUnloading = false; });
 
     window.vimixCall = {
       startSend,
-      stopSend: () => stopSend(false),
+      stopSend: () => stopSend(false, false),
       toggleSend: (roomId, vcamHint) => sendActive
-        ? (stopSend(false), false)
+        ? (stopSend(false, false), false)
         : startSend(typeof roomId === "string" ? roomId : undefined, typeof vcamHint === "string" ? vcamHint : undefined),
       setCamera,
       startRecv,
-      stopRecv: () => stopRecv(false),
-      toggleRecv: (roomId) => recvActive ? (stopRecv(false), false) : startRecv(typeof roomId === "string" ? roomId : undefined),
-      stopAll,
+      stopRecv: () => stopRecv(false, false),
+      toggleRecv: (roomId) => recvActive ? (stopRecv(false, false), false) : startRecv(typeof roomId === "string" ? roomId : undefined),
+      stopAll: () => stopAll(false),
       setAudioEnabled: (on) => {
         pcmAudioEnabled = !!on;
         const tr = pcmDest && pcmDest.stream.getAudioTracks()[0];
@@ -1335,14 +1521,13 @@
       })
     };
 
-    btnSend.onclick = () => sendActive ? stopSend(false) : startSend();
-    btnRecv.onclick = () => recvActive ? stopRecv(false) : startRecv();
-    btnStop.onclick = stopAll;
+    btnSend.onclick = () => sendActive ? stopSend(false, false) : startSend();
+    btnRecv.onclick = () => recvActive ? stopRecv(false, false) : startRecv();
+    btnStop.onclick = () => stopAll(false);
     camSelect.onchange = () => {
       const opt = camSelect.options[camSelect.selectedIndex];
       if (opt) setCamera(opt.textContent);
     };
-    window.addEventListener("beforeunload", stopAll);
 
     (async () => {
       let initSend = sanitizeRoom(params.get("send") || "");
