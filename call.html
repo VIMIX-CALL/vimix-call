@@ -1,0 +1,228 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>VIMIX Call P2P</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background: #000; color: #fff; font-family: Segoe UI, sans-serif;
+      height: 100vh; display: flex; flex-direction: column; overflow: hidden;
+    }
+    #toolbar {
+      background: #181a20; padding: 10px 14px; display: flex; flex-wrap: wrap;
+      gap: 8px; align-items: center; border-bottom: 1px solid #2b2f3a; z-index: 10;
+    }
+    #toolbar.hidden { display: none; }
+    input, select, button {
+      background: #252932; color: #fff; border: 1px solid #3a404d;
+      padding: 6px 10px; border-radius: 4px; font-size: 13px;
+    }
+    button { cursor: pointer; font-weight: 600; }
+    #btnSend { background: #1e7e34; border-color: #1e7e34; }
+    #btnPlay { background: #0069d9; border-color: #0069d9; }
+    #btnStop { background: #c82333; border-color: #c82333; }
+    #status { margin-left: auto; font-size: 12px; color: #9aa4b2; }
+    #stage {
+      flex: 1; position: relative; background: #000;
+      display: flex; align-items: center; justify-content: center;
+    }
+    video { width: 100%; height: 100%; object-fit: contain; background: #000; }
+  </style>
+</head>
+<body>
+  <div id="toolbar">
+    <input id="roomInput" type="text" placeholder="Nhập Room ID (vd: stream1)" value="stream1" />
+    <select id="camSelect"><option value="">Đang tải Camera...</option></select>
+    <select id="micSelect"><option value="">Đang tải Mic...</option></select>
+    <button id="btnSend">Phát (Send)</button>
+    <button id="btnPlay">Nhận (Play)</button>
+    <button id="btnStop">Dừng</button>
+    <span id="status">Sẵn sàng</span>
+  </div>
+
+  <div id="stage">
+    <video id="videoEl" autoplay playsinline></video>
+  </div>
+
+  <!-- Firebase SDK (chỉ dùng Realtime Database để bắt tay Signaling) -->
+  <script src="https://www.gstatic.com/firebasejs/10.12.0/firebase-app-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/10.12.0/firebase-database-compat.js"></script>
+
+  <script>
+    // Cấu hình trỏ thẳng vào Firebase Realtime Database của huynh
+    const firebaseConfig = {
+      databaseURL: "https://vimix-call-default-rtdb.asia-southeast1.firebasedatabase.app"
+    };
+    firebase.initializeApp(firebaseConfig);
+    const db = firebase.database();
+
+    const rtcConfig = {
+      iceServers: [
+        { urls: "stun:stun.l.google.com:19302" },
+        { urls: "stun:stun1.l.google.com:19302" },
+        { urls: "stun:stun2.l.google.com:19302" }
+      ]
+    };
+
+    const toolbar = document.getElementById("toolbar");
+    const roomInput = document.getElementById("roomInput");
+    const camSelect = document.getElementById("camSelect");
+    const micSelect = document.getElementById("micSelect");
+    const videoEl = document.getElementById("videoEl");
+    const statusEl = document.getElementById("status");
+
+    let pc = null;
+    let localStream = null;
+    let activeRefs = [];
+
+    function setStatus(msg) { statusEl.textContent = msg; }
+
+    function cleanup() {
+      activeRefs.forEach(r => r.off());
+      activeRefs = [];
+      if (pc) { pc.close(); pc = null; }
+      if (localStream) {
+        localStream.getTracks().forEach(t => t.stop());
+        localStream = null;
+      }
+      videoEl.srcObject = null;
+      setStatus("Đã dừng");
+    }
+
+    async function loadDevices() {
+      try {
+        const temp = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
+        temp.getTracks().forEach(t => t.stop());
+        const devices = await navigator.mediaDevices.enumerateDevices();
+        camSelect.innerHTML = "";
+        micSelect.innerHTML = "";
+        devices.forEach(d => {
+          const opt = document.createElement("option");
+          opt.value = d.deviceId;
+          opt.text = d.label || (d.kind === "videoinput" ? "Camera" : "Microphone");
+          if (d.kind === "videoinput") camSelect.appendChild(opt);
+          if (d.kind === "audioinput") micSelect.appendChild(opt);
+        });
+      } catch (e) {
+        setStatus("Chưa cấp quyền Camera/Mic (cần HTTPS hoặc localhost)");
+      }
+    }
+
+    async function startSender() {
+      cleanup();
+      const roomId = roomInput.value.trim();
+      if (!roomId) return alert("Hãy nhập Room ID!");
+
+      setStatus("Đang mở Camera/Mic...");
+      localStream = await navigator.mediaDevices.getUserMedia({
+        video: {
+          deviceId: camSelect.value ? { exact: camSelect.value } : undefined,
+          width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 30 }
+        },
+        audio: {
+          deviceId: micSelect.value ? { exact: micSelect.value } : undefined,
+          echoCancellation: false, noiseSuppression: false, autoGainControl: false
+        }
+      });
+
+      videoEl.muted = true;
+      videoEl.srcObject = localStream;
+
+      const roomRef = db.ref("rooms/" + roomId);
+      await roomRef.remove(); // Xóa phiên cũ
+
+      pc = new RTCPeerConnection(rtcConfig);
+      localStream.getTracks().forEach(track => pc.addTrack(track, localStream));
+
+      pc.onicecandidate = e => {
+        if (e.candidate) roomRef.child("offerCandidates").push(e.candidate.toJSON());
+      };
+      pc.onconnectionstatechange = () => setStatus("Trạng thái P2P: " + pc.connectionState);
+
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+      await roomRef.child("offer").set({ type: offer.type, sdp: offer.sdp });
+      setStatus("Đang chờ đầu nhận vào phòng: " + roomId);
+
+      const answerRef = roomRef.child("answer");
+      answerRef.on("value", async snap => {
+        const data = snap.val();
+        if (data && !pc.currentRemoteDescription) {
+          await pc.setRemoteDescription(new RTCSessionDescription(data));
+          setStatus("Đã bắt tay! Đang truyền P2P...");
+        }
+      });
+      activeRefs.push(answerRef);
+
+      const ansCandRef = roomRef.child("answerCandidates");
+      ansCandRef.on("child_added", snap => {
+        const c = snap.val();
+        if (c && pc) pc.addIceCandidate(new RTCIceCandidate(c)).catch(() => {});
+      });
+      activeRefs.push(ansCandRef);
+    }
+
+    async function startPlayer() {
+      cleanup();
+      const roomId = roomInput.value.trim();
+      if (!roomId) return alert("Hãy nhập Room ID!");
+
+      const roomRef = db.ref("rooms/" + roomId);
+      setStatus("Đang chờ tín hiệu từ phòng: " + roomId);
+
+      pc = new RTCPeerConnection(rtcConfig);
+      pc.ontrack = e => {
+        videoEl.muted = false;
+        videoEl.srcObject = e.streams[0];
+        videoEl.play().catch(() => {});
+        setStatus("Đang nhận hình ảnh P2P!");
+      };
+      pc.onicecandidate = e => {
+        if (e.candidate) roomRef.child("answerCandidates").push(e.candidate.toJSON());
+      };
+      pc.onconnectionstatechange = () => setStatus("Trạng thái P2P: " + pc.connectionState);
+
+      const offerRef = roomRef.child("offer");
+      let answered = false;
+      offerRef.on("value", async snap => {
+        const offer = snap.val();
+        if (offer && !answered) {
+          answered = true;
+          await pc.setRemoteDescription(new RTCSessionDescription(offer));
+          const answer = await pc.createAnswer();
+          await pc.setLocalDescription(answer);
+          await roomRef.child("answer").set({ type: answer.type, sdp: answer.sdp });
+
+          const offerCandRef = roomRef.child("offerCandidates");
+          offerCandRef.on("child_added", cSnap => {
+            const c = cSnap.val();
+            if (c && pc) pc.addIceCandidate(new RTCIceCandidate(c)).catch(() => {});
+          });
+          activeRefs.push(offerCandRef);
+        }
+      });
+      activeRefs.push(offerRef);
+    }
+
+    document.getElementById("btnSend").onclick = startSender;
+    document.getElementById("btnPlay").onclick = startPlayer;
+    document.getElementById("btnStop").onclick = cleanup;
+
+    // Tự động nhận tham số URL: ?room=stream1&role=play (dùng để nhúng vào VIMIX)
+    const params = new URLSearchParams(location.search);
+    const urlRoom = params.get("room");
+    const urlRole = params.get("role");
+    if (urlRoom) roomInput.value = urlRoom;
+
+    if (urlRole === "play") {
+      toolbar.classList.add("hidden");
+      startPlayer();
+    } else {
+      loadDevices();
+      if (urlRole === "send") setTimeout(startSender, 800);
+    }
+  </script>
+</body>
+</html>
