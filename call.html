@@ -159,7 +159,8 @@
       const summary = parts.length ? parts.join(" | ") : "Sẵn sàng";
       statusEl.textContent = summary;
 
-      const hasVideo = stageVideo.srcObject && stageVideo.srcObject.getVideoTracks().some(t => t.readyState === "live");
+      const hasVideo = (stageVideo.videoWidth > 0) ||
+        (stageVideo.srcObject && stageVideo.srcObject.getVideoTracks().some(t => t.readyState === "live"));
       idleBanner.classList.toggle("hidden", !!hasVideo);
       bannerTitle.textContent = isVimixMode ? "VIMIX Call" : "VIMIX Call P2P";
       bannerSub.textContent = summary;
@@ -182,6 +183,9 @@
         }
       } catch {}
     }
+
+    stageVideo.addEventListener("loadeddata", updateUiState);
+    stageVideo.addEventListener("playing", updateUiState);
 
     async function ensurePcmSenderTrack() {
       if (pcmDest && pcmCtx && pcmCtx.state !== "closed") {
@@ -402,8 +406,11 @@
       if (!sendStream) return;
 
       sendPc = new RTCPeerConnection(ICE_CONFIG);
-      sendStream.getTracks().forEach(t => sendPc.addTrack(t, sendStream));
-      if (pcmTrack) sendPc.addTrack(pcmTrack, pcmDest.stream);
+      // Gộp chung video + tiếng Direct PCM vào 1 MediaStream duy nhất
+      const combinedStream = new MediaStream();
+      sendStream.getTracks().forEach(t => combinedStream.addTrack(t));
+      if (pcmTrack) combinedStream.addTrack(pcmTrack);
+      combinedStream.getTracks().forEach(t => sendPc.addTrack(t, combinedStream));
 
       sendPc.onconnectionstatechange = () => {
         if (!sendPc) return;
@@ -546,7 +553,6 @@
       }
     }
 
-    // Đổi Camera trực tiếp khi đang phát (không ngắt kết nối P2P)
     async function setCamera(newCamHint) {
       cfgVcamHint = normalizeCamHint(newCamHint);
       if (!sendActive) {
@@ -656,13 +662,20 @@
 
         try {
           recvPc = new RTCPeerConnection(ICE_CONFIG);
+          // Luôn gộp mọi track (hình + tiếng) vào 1 remoteStream duy nhất, không ghi đè srcObject
           const remoteStream = new MediaStream();
           recvPc.ontrack = e => {
-            if (e.streams && e.streams[0]) {
-              stageVideo.srcObject = e.streams[0];
-            } else {
+            if (e.track && !remoteStream.getTracks().includes(e.track)) {
               remoteStream.addTrack(e.track);
+            }
+            if (stageVideo.srcObject !== remoteStream) {
               stageVideo.srcObject = remoteStream;
+            }
+            if (e.track) {
+              e.track.onunmute = () => {
+                stageVideo.play().catch(() => {});
+                updateUiState();
+              };
             }
             stageVideo.muted = false;
             stageVideo.play().catch(() => {});
@@ -709,7 +722,6 @@
       updateUiState();
     }
 
-    // Cầu nối điều khiển từ các nút C# ngay trong app VIMIX
     window.vimixCall = {
       startSend,
       stopSend: () => stopSend(false),
