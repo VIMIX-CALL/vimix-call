@@ -3,226 +3,538 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>VIMIX Call P2P</title>
+  <title>VIMIX Call P2P (2 Chiều)</title>
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; }
     body {
-      background: #000; color: #fff; font-family: Segoe UI, sans-serif;
+      background: #000; color: #fff; font-family: "Segoe UI", sans-serif;
       height: 100vh; display: flex; flex-direction: column; overflow: hidden;
     }
     #toolbar {
-      background: #181a20; padding: 10px 14px; display: flex; flex-wrap: wrap;
-      gap: 8px; align-items: center; border-bottom: 1px solid #2b2f3a; z-index: 10;
+      background: #181a20; padding: 8px 12px; display: flex; flex-wrap: wrap;
+      gap: 6px; align-items: center; border-bottom: 1px solid #2b2f3a; z-index: 20;
     }
     #toolbar.hidden { display: none; }
+    .grp { display: inline-flex; align-items: center; gap: 4px; }
+    .lbl { font-size: 12px; color: #9aa4b2; }
     input, select, button {
       background: #252932; color: #fff; border: 1px solid #3a404d;
-      padding: 6px 10px; border-radius: 4px; font-size: 13px;
+      padding: 5px 8px; border-radius: 4px; font-size: 12px;
     }
+    input { width: 115px; }
+    select { max-width: 190px; }
     button { cursor: pointer; font-weight: 600; }
     #btnSend { background: #1e7e34; border-color: #1e7e34; }
-    #btnPlay { background: #0069d9; border-color: #0069d9; }
+    #btnSend.active { background: #28a745; box-shadow: 0 0 0 1px #7ee787; }
+    #btnRecv { background: #0069d9; border-color: #0069d9; }
+    #btnRecv.active { background: #1f88ff; box-shadow: 0 0 0 1px #79c0ff; }
     #btnStop { background: #c82333; border-color: #c82333; }
     #status { margin-left: auto; font-size: 12px; color: #9aa4b2; }
     #stage {
       flex: 1; position: relative; background: #000;
       display: flex; align-items: center; justify-content: center;
     }
-    video { width: 100%; height: 100%; object-fit: contain; background: #000; }
+    #stageVideo {
+      width: 100%; height: 100%; object-fit: contain; background: #000;
+    }
+    #idleBanner {
+      position: absolute; inset: 0; display: flex; flex-direction: column;
+      align-items: center; justify-content: center; gap: 8px;
+      pointer-events: none; color: #9aa4b2; font-size: 15px; text-align: center;
+      padding: 16px;
+    }
+    #idleBanner.hidden { display: none; }
+    #idleBanner strong { color: #e6edf3; font-size: 18px; }
   </style>
+  <script src="https://www.gstatic.com/firebasejs/8.10.1/firebase-app.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/8.10.1/firebase-database.js"></script>
 </head>
 <body>
   <div id="toolbar">
-    <input id="roomInput" type="text" placeholder="Nhập Room ID (vd: stream1)" value="stream1" />
-    <select id="camSelect"><option value="">Đang tải Camera...</option></select>
-    <select id="micSelect"><option value="">Đang tải Mic...</option></select>
+    <span class="grp">
+      <span class="lbl">Gửi:</span>
+      <input id="sendRoomInput" placeholder="ID gửi" />
+    </span>
+    <span class="grp">
+      <span class="lbl">Nhận:</span>
+      <input id="recvRoomInput" placeholder="ID nhận" />
+    </span>
+    <select id="camSelect" title="Camera phát"></select>
+    <select id="micSelect" title="Micro phát"></select>
     <button id="btnSend">Phát (Send)</button>
-    <button id="btnPlay">Nhận (Play)</button>
+    <button id="btnRecv">Nhận (Play)</button>
     <button id="btnStop">Dừng</button>
     <span id="status">Sẵn sàng</span>
   </div>
 
   <div id="stage">
-    <video id="videoEl" autoplay playsinline></video>
+    <video id="stageVideo" autoplay playsinline></video>
+    <div id="idleBanner">
+      <strong id="bannerTitle">VIMIX Call P2P</strong>
+      <div id="bannerSub">Sẵn sàng kết nối</div>
+    </div>
   </div>
 
-  <!-- Firebase SDK (chỉ dùng Realtime Database để bắt tay Signaling) -->
-  <script src="https://www.gstatic.com/firebasejs/10.12.0/firebase-app-compat.js"></script>
-  <script src="https://www.gstatic.com/firebasejs/10.12.0/firebase-database-compat.js"></script>
-
   <script>
-    // Cấu hình trỏ thẳng vào Firebase Realtime Database của huynh
-    const firebaseConfig = {
+    firebase.initializeApp({
       databaseURL: "https://vimix-call-default-rtdb.asia-southeast1.firebasedatabase.app"
-    };
-    firebase.initializeApp(firebaseConfig);
+    });
     const db = firebase.database();
 
-    const rtcConfig = {
+    const ICE_CONFIG = {
       iceServers: [
         { urls: "stun:stun.l.google.com:19302" },
-        { urls: "stun:stun1.l.google.com:19302" },
-        { urls: "stun:stun2.l.google.com:19302" }
+        { urls: "stun:stun1.l.google.com:19302" }
       ]
     };
 
+    const params = new URLSearchParams(location.search);
+    const isVimixMode = (params.get("mode") || "").toLowerCase() === "vimix";
+    const legacyRole = (params.get("role") || "").toLowerCase();
+    const legacyRoom = params.get("room") || "";
+
     const toolbar = document.getElementById("toolbar");
-    const roomInput = document.getElementById("roomInput");
+    const sendRoomInput = document.getElementById("sendRoomInput");
+    const recvRoomInput = document.getElementById("recvRoomInput");
     const camSelect = document.getElementById("camSelect");
     const micSelect = document.getElementById("micSelect");
-    const videoEl = document.getElementById("videoEl");
+    const btnSend = document.getElementById("btnSend");
+    const btnRecv = document.getElementById("btnRecv");
+    const btnStop = document.getElementById("btnStop");
     const statusEl = document.getElementById("status");
+    const stageVideo = document.getElementById("stageVideo");
+    const idleBanner = document.getElementById("idleBanner");
+    const bannerTitle = document.getElementById("bannerTitle");
+    const bannerSub = document.getElementById("bannerSub");
 
-    let pc = null;
-    let localStream = null;
-    let activeRefs = [];
+    let sendPc = null;
+    let sendStream = null;
+    let sendRefs = [];
+    let sendActive = false;
+    let currentSendRoom = "";
+    let sendStateText = "off";
 
-    function setStatus(msg) { statusEl.textContent = msg; }
+    let recvPc = null;
+    let recvRefs = [];
+    let recvActive = false;
+    let currentRecvRoom = "";
+    let recvStateText = "off";
+    let lastOfferSdp = "";
 
-    function cleanup() {
-      activeRefs.forEach(r => r.off());
-      activeRefs = [];
-      if (pc) { pc.close(); pc = null; }
-      if (localStream) {
-        localStream.getTracks().forEach(t => t.stop());
-        localStream = null;
-      }
-      videoEl.srcObject = null;
-      setStatus("Đã dừng");
+    let cfgVcamHint = params.get("vcam") || (isVimixMode ? "VIMIX Video" : "");
+    let cfgMicHint = params.get("mic") || "";
+
+    function sanitizeRoom(v) {
+      return (v || "").trim().replace(/[^a-zA-Z0-9_-]/g, "");
     }
 
-    async function loadDevices() {
+    function updateUiState() {
+      btnSend.classList.toggle("active", sendActive);
+      btnRecv.classList.toggle("active", recvActive);
+      btnSend.textContent = sendActive ? "Dừng Gửi" : "Phát (Send)";
+      btnRecv.textContent = recvActive ? "Dừng Nhận" : "Nhận (Play)";
+
+      const parts = [];
+      if (sendActive || sendStateText !== "off") parts.push("Gửi[" + (currentSendRoom || "-") + "]: " + sendStateText);
+      if (recvActive || recvStateText !== "off") parts.push("Nhận[" + (currentRecvRoom || "-") + "]: " + recvStateText);
+      const summary = parts.length ? parts.join(" | ") : "Sẵn sàng";
+      statusEl.textContent = summary;
+
+      const hasRemoteVideo = stageVideo.srcObject && stageVideo.srcObject.getVideoTracks().some(t => t.readyState === "live");
+      idleBanner.classList.toggle("hidden", !!hasRemoteVideo);
+      bannerTitle.textContent = isVimixMode ? "VIMIX Call" : "VIMIX Call P2P";
+      bannerSub.textContent = summary;
+
       try {
-        const temp = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
-        temp.getTracks().forEach(t => t.stop());
-        const devices = await navigator.mediaDevices.enumerateDevices();
-        camSelect.innerHTML = "";
-        micSelect.innerHTML = "";
-        devices.forEach(d => {
-          const opt = document.createElement("option");
-          opt.value = d.deviceId;
-          opt.text = d.label || (d.kind === "videoinput" ? "Camera" : "Microphone");
-          if (d.kind === "videoinput") camSelect.appendChild(opt);
-          if (d.kind === "audioinput") micSelect.appendChild(opt);
+        if (window.chrome && window.chrome.webview) {
+          window.chrome.webview.postMessage("VCALL|" + JSON.stringify({
+            sending: sendActive,
+            receiving: recvActive,
+            sendRoom: currentSendRoom || sanitizeRoom(sendRoomInput.value),
+            recvRoom: currentRecvRoom || sanitizeRoom(recvRoomInput.value),
+            sendState: sendStateText,
+            recvState: recvStateText,
+            vcam: cfgVcamHint,
+            mic: cfgMicHint
+          }));
+        }
+      } catch {}
+    }
+
+    async function ensureDevices(needPermission) {
+      let devs = await navigator.mediaDevices.enumerateDevices();
+      const hasLabels = devs.some(d => d.label && d.label.trim().length > 0);
+      if (!hasLabels && needPermission) {
+        try {
+          const tmp = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
+          tmp.getTracks().forEach(t => t.stop());
+        } catch {
+          try {
+            const tmpV = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+            tmpV.getTracks().forEach(t => t.stop());
+          } catch {}
+        }
+        devs = await navigator.mediaDevices.enumerateDevices();
+      }
+      const prevCam = camSelect.value;
+      const prevMic = micSelect.value;
+      camSelect.innerHTML = "";
+      micSelect.innerHTML = '<option value="__none__">(Không gửi tiếng)</option>';
+
+      devs.filter(d => d.kind === "videoinput").forEach((d, idx) => {
+        const opt = document.createElement("option");
+        opt.value = d.deviceId;
+        opt.textContent = d.label || ("Camera " + (idx + 1));
+        camSelect.appendChild(opt);
+      });
+      devs.filter(d => d.kind === "audioinput").forEach((d, idx) => {
+        const opt = document.createElement("option");
+        opt.value = d.deviceId;
+        opt.textContent = d.label || ("Mic " + (idx + 1));
+        micSelect.appendChild(opt);
+      });
+
+      const matchedCam = matchDevice(devs, "videoinput", cfgVcamHint, false);
+      if (matchedCam) camSelect.value = matchedCam.deviceId;
+      else if (prevCam && [...camSelect.options].some(o => o.value === prevCam)) camSelect.value = prevCam;
+
+      if (cfgMicHint.toLowerCase() === "none") {
+        micSelect.value = "__none__";
+      } else {
+        const matchedMic = matchDevice(devs, "audioinput", cfgMicHint, true);
+        if (matchedMic) micSelect.value = matchedMic.deviceId;
+        else if (prevMic && [...micSelect.options].some(o => o.value === prevMic)) micSelect.value = prevMic;
+        else if (micSelect.options.length > 1) micSelect.selectedIndex = 1;
+      }
+      return devs;
+    }
+
+    function matchDevice(devs, kind, hint, avoidCableD) {
+      const h = (hint || "").trim().toLowerCase();
+      if (!h) return null;
+      const list = devs.filter(d => d.kind === kind);
+      for (const d of list) {
+        const lb = (d.label || "").toLowerCase();
+        if (avoidCableD && !h.includes("cable-d") && (lb.includes("cable-d") || lb.includes("cable d"))) continue;
+        if (h === "cable output") {
+          if (lb.startsWith("cable output") || (lb.includes("cable output") && !/cable-[a-h]/i.test(lb) && !lb.includes("hi-fi")))
+            return d;
+        } else if (lb.includes(h)) {
+          return d;
+        }
+      }
+      return null;
+    }
+
+    function stopSend(silent) {
+      sendRefs.forEach(r => { try { r.off(); } catch {} });
+      sendRefs = [];
+      if (sendPc) { try { sendPc.close(); } catch {} sendPc = null; }
+      if (sendStream) {
+        try { sendStream.getTracks().forEach(t => t.stop()); } catch {}
+        if (stageVideo.srcObject === sendStream) stageVideo.srcObject = null;
+        sendStream = null;
+      }
+      sendActive = false;
+      sendStateText = "off";
+      if (!silent) updateUiState();
+    }
+
+    function stopRecv(silent) {
+      recvRefs.forEach(r => { try { r.off(); } catch {} });
+      recvRefs = [];
+      if (recvPc) { try { recvPc.close(); } catch {} recvPc = null; }
+      lastOfferSdp = "";
+      if (stageVideo.srcObject && stageVideo.srcObject !== sendStream) {
+        stageVideo.srcObject = null;
+      }
+      recvActive = false;
+      recvStateText = "off";
+      if (!silent) updateUiState();
+    }
+
+    async function startSend(overrideRoom, overrideVcam, overrideMic) {
+      stopSend(true);
+      if (typeof overrideRoom === "string") sendRoomInput.value = overrideRoom;
+      if (typeof overrideVcam === "string") cfgVcamHint = overrideVcam;
+      if (typeof overrideMic === "string") cfgMicHint = overrideMic;
+
+      const roomId = sanitizeRoom(sendRoomInput.value);
+      if (!roomId) {
+        sendStateText = "thiếu ID gửi";
+        updateUiState();
+        return false;
+      }
+      if (recvActive && roomId === currentRecvRoom) {
+        sendStateText = "trùng ID nhận";
+        updateUiState();
+        return false;
+      }
+
+      currentSendRoom = roomId;
+      sendStateText = "đang mở thiết bị...";
+      updateUiState();
+
+      try {
+        const devs = await ensureDevices(true);
+        let camId = camSelect.value;
+        let camLabel = "";
+        if (cfgVcamHint) {
+          const hitCam = matchDevice(devs, "videoinput", cfgVcamHint, false);
+          if (hitCam) {
+            camId = hitCam.deviceId;
+            camLabel = hitCam.label;
+            camSelect.value = camId;
+          } else if (isVimixMode) {
+            sendStateText = "không thấy " + cfgVcamHint + " (bật External/VirtualCam)";
+            updateUiState();
+            return false;
+          }
+        }
+
+        let audioConstraint = false;
+        const micHintLow = (cfgMicHint || "").trim().toLowerCase();
+        if (micHintLow !== "none" && micSelect.value !== "__none__") {
+          let micId = micSelect.value;
+          let micLabel = "";
+          if (micHintLow) {
+            const hitMic = matchDevice(devs, "audioinput", cfgMicHint, true);
+            if (hitMic) {
+              micId = hitMic.deviceId;
+              micLabel = hitMic.label;
+              micSelect.value = micId;
+            }
+          } else {
+            const selOpt = micSelect.options[micSelect.selectedIndex];
+            micLabel = selOpt ? selOpt.textContent : "";
+          }
+          const isStudioCable = isVimixMode || /cable|vb-audio|virtual/i.test(micLabel);
+          audioConstraint = {
+            ...(micId && micId !== "__none__" ? { deviceId: { exact: micId } } : {}),
+            echoCancellation: !isStudioCable,
+            noiseSuppression: !isStudioCable,
+            autoGainControl: !isStudioCable
+          };
+        }
+
+        const videoConstraint = camId
+          ? { deviceId: { exact: camId }, width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 30 } }
+          : { width: { ideal: 1280 }, height: { ideal: 720 } };
+
+        sendStream = await navigator.mediaDevices.getUserMedia({ video: videoConstraint, audio: audioConstraint });
+        if (!recvActive && !isVimixMode) {
+          stageVideo.muted = true;
+          stageVideo.srcObject = sendStream;
+          stageVideo.play().catch(() => {});
+        }
+
+        sendPc = new RTCPeerConnection(ICE_CONFIG);
+        sendStream.getTracks().forEach(t => sendPc.addTrack(t, sendStream));
+        sendPc.onconnectionstatechange = () => {
+          if (!sendPc) return;
+          sendStateText = sendPc.connectionState;
+          updateUiState();
+        };
+
+        const roomRef = db.ref("rooms/" + roomId);
+        await roomRef.remove();
+
+        const offerCandRef = roomRef.child("offerCandidates");
+        sendPc.onicecandidate = e => {
+          if (e.candidate) offerCandRef.push(e.candidate.toJSON());
+        };
+
+        const offer = await sendPc.createOffer();
+        await sendPc.setLocalDescription(offer);
+        await roomRef.child("offer").set({ type: offer.type, sdp: offer.sdp, ts: Date.now() });
+
+        let answered = false;
+        const ansRef = roomRef.child("answer");
+        ansRef.on("value", async snap => {
+          const ans = snap.val();
+          if (!answered && ans && ans.sdp && sendPc) {
+            answered = true;
+            try {
+              await sendPc.setRemoteDescription(new RTCSessionDescription(ans));
+              sendStateText = "đã bắt tay";
+              updateUiState();
+            } catch (err) {
+              sendStateText = "lỗi answer: " + err.message;
+              updateUiState();
+            }
+          }
         });
-      } catch (e) {
-        setStatus("Chưa cấp quyền Camera/Mic (cần HTTPS hoặc localhost)");
+        sendRefs.push(ansRef);
+
+        const ansCandRef = roomRef.child("answerCandidates");
+        ansCandRef.on("child_added", snap => {
+          const c = snap.val();
+          if (c && sendPc) sendPc.addIceCandidate(new RTCIceCandidate(c)).catch(() => {});
+        });
+        sendRefs.push(ansCandRef);
+
+        sendActive = true;
+        sendStateText = "đang chờ nhận";
+        updateUiState();
+        return true;
+      } catch (err) {
+        stopSend(true);
+        sendStateText = "lỗi: " + (err && err.message ? err.message : err);
+        updateUiState();
+        return false;
       }
     }
 
-    async function startSender() {
-      cleanup();
-      const roomId = roomInput.value.trim();
-      if (!roomId) return alert("Hãy nhập Room ID!");
+    async function startRecv(overrideRoom) {
+      stopRecv(true);
+      if (typeof overrideRoom === "string") recvRoomInput.value = overrideRoom;
 
-      setStatus("Đang mở Camera/Mic...");
-      localStream = await navigator.mediaDevices.getUserMedia({
-        video: {
-          deviceId: camSelect.value ? { exact: camSelect.value } : undefined,
-          width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 30 }
-        },
-        audio: {
-          deviceId: micSelect.value ? { exact: micSelect.value } : undefined,
-          echoCancellation: false, noiseSuppression: false, autoGainControl: false
-        }
-      });
+      const roomId = sanitizeRoom(recvRoomInput.value);
+      if (!roomId) {
+        recvStateText = "thiếu ID nhận";
+        updateUiState();
+        return false;
+      }
+      if (sendActive && roomId === currentSendRoom) {
+        recvStateText = "trùng ID gửi";
+        updateUiState();
+        return false;
+      }
 
-      videoEl.muted = true;
-      videoEl.srcObject = localStream;
-
-      const roomRef = db.ref("rooms/" + roomId);
-      await roomRef.remove(); // Xóa phiên cũ
-
-      pc = new RTCPeerConnection(rtcConfig);
-      localStream.getTracks().forEach(track => pc.addTrack(track, localStream));
-
-      pc.onicecandidate = e => {
-        if (e.candidate) roomRef.child("offerCandidates").push(e.candidate.toJSON());
-      };
-      pc.onconnectionstatechange = () => setStatus("Trạng thái P2P: " + pc.connectionState);
-
-      const offer = await pc.createOffer();
-      await pc.setLocalDescription(offer);
-      await roomRef.child("offer").set({ type: offer.type, sdp: offer.sdp });
-      setStatus("Đang chờ đầu nhận vào phòng: " + roomId);
-
-      const answerRef = roomRef.child("answer");
-      answerRef.on("value", async snap => {
-        const data = snap.val();
-        if (data && !pc.currentRemoteDescription) {
-          await pc.setRemoteDescription(new RTCSessionDescription(data));
-          setStatus("Đã bắt tay! Đang truyền P2P...");
-        }
-      });
-      activeRefs.push(answerRef);
-
-      const ansCandRef = roomRef.child("answerCandidates");
-      ansCandRef.on("child_added", snap => {
-        const c = snap.val();
-        if (c && pc) pc.addIceCandidate(new RTCIceCandidate(c)).catch(() => {});
-      });
-      activeRefs.push(ansCandRef);
-    }
-
-    async function startPlayer() {
-      cleanup();
-      const roomId = roomInput.value.trim();
-      if (!roomId) return alert("Hãy nhập Room ID!");
+      currentRecvRoom = roomId;
+      recvActive = true;
+      recvStateText = "đang chờ phát...";
+      updateUiState();
 
       const roomRef = db.ref("rooms/" + roomId);
-      setStatus("Đang chờ tín hiệu từ phòng: " + roomId);
-
-      pc = new RTCPeerConnection(rtcConfig);
-      pc.ontrack = e => {
-        videoEl.muted = false;
-        videoEl.srcObject = e.streams[0];
-        videoEl.play().catch(() => {});
-        setStatus("Đang nhận hình ảnh P2P!");
-      };
-      pc.onicecandidate = e => {
-        if (e.candidate) roomRef.child("answerCandidates").push(e.candidate.toJSON());
-      };
-      pc.onconnectionstatechange = () => setStatus("Trạng thái P2P: " + pc.connectionState);
-
       const offerRef = roomRef.child("offer");
-      let answered = false;
+      let offerCandRef = null;
+
       offerRef.on("value", async snap => {
         const offer = snap.val();
-        if (offer && !answered) {
-          answered = true;
-          await pc.setRemoteDescription(new RTCSessionDescription(offer));
-          const answer = await pc.createAnswer();
-          await pc.setLocalDescription(answer);
-          await roomRef.child("answer").set({ type: answer.type, sdp: answer.sdp });
+        if (!offer || !offer.sdp) {
+          recvStateText = "chờ phòng " + roomId;
+          updateUiState();
+          return;
+        }
+        if (offer.sdp === lastOfferSdp) return;
+        lastOfferSdp = offer.sdp;
 
-          const offerCandRef = roomRef.child("offerCandidates");
+        if (offerCandRef) { try { offerCandRef.off(); } catch {} offerCandRef = null; }
+        if (recvPc) { try { recvPc.close(); } catch {} recvPc = null; }
+
+        try {
+          recvPc = new RTCPeerConnection(ICE_CONFIG);
+          const remoteStream = new MediaStream();
+          recvPc.ontrack = e => {
+            if (e.streams && e.streams[0]) {
+              stageVideo.srcObject = e.streams[0];
+            } else {
+              remoteStream.addTrack(e.track);
+              stageVideo.srcObject = remoteStream;
+            }
+            stageVideo.muted = false;
+            stageVideo.play().catch(() => {});
+            updateUiState();
+          };
+          recvPc.onconnectionstatechange = () => {
+            if (!recvPc) return;
+            recvStateText = recvPc.connectionState;
+            updateUiState();
+          };
+
+          const ansCandRef = roomRef.child("answerCandidates");
+          await ansCandRef.remove().catch(() => {});
+          recvPc.onicecandidate = e => {
+            if (e.candidate) ansCandRef.push(e.candidate.toJSON());
+          };
+
+          await recvPc.setRemoteDescription(new RTCSessionDescription(offer));
+          const answer = await recvPc.createAnswer();
+          await recvPc.setLocalDescription(answer);
+          await roomRef.child("answer").set({ type: answer.type, sdp: answer.sdp, ts: Date.now() });
+
+          offerCandRef = roomRef.child("offerCandidates");
           offerCandRef.on("child_added", cSnap => {
             const c = cSnap.val();
-            if (c && pc) pc.addIceCandidate(new RTCIceCandidate(c)).catch(() => {});
+            if (c && recvPc) recvPc.addIceCandidate(new RTCIceCandidate(c)).catch(() => {});
           });
-          activeRefs.push(offerCandRef);
+          recvRefs.push(offerCandRef);
+
+          recvStateText = "đã bắt tay";
+          updateUiState();
+        } catch (err) {
+          recvStateText = "lỗi nhận: " + (err && err.message ? err.message : err);
+          updateUiState();
         }
       });
-      activeRefs.push(offerRef);
+      recvRefs.push(offerRef);
+      return true;
     }
 
-    document.getElementById("btnSend").onclick = startSender;
-    document.getElementById("btnPlay").onclick = startPlayer;
-    document.getElementById("btnStop").onclick = cleanup;
-
-    // Tự động nhận tham số URL: ?room=stream1&role=play (dùng để nhúng vào VIMIX)
-    const params = new URLSearchParams(location.search);
-    const urlRoom = params.get("room");
-    const urlRole = params.get("role");
-    if (urlRoom) roomInput.value = urlRoom;
-
-    if (urlRole === "play") {
-      toolbar.classList.add("hidden");
-      startPlayer();
-    } else {
-      loadDevices();
-      if (urlRole === "send") setTimeout(startSender, 800);
+    function stopAll() {
+      stopSend(true);
+      stopRecv(true);
+      updateUiState();
     }
+
+    // Cầu nối điều khiển trực tiếp từ các nút C# bên trong app VIMIX
+    window.vimixCall = {
+      startSend,
+      stopSend: () => stopSend(false),
+      toggleSend: () => sendActive ? (stopSend(false), false) : startSend(),
+      startRecv,
+      stopRecv: () => stopRecv(false),
+      toggleRecv: () => recvActive ? (stopRecv(false), false) : startRecv(),
+      stopAll,
+      setConfig: (sendId, recvId, vcamHint, micHint) => {
+        if (typeof sendId === "string") sendRoomInput.value = sanitizeRoom(sendId);
+        if (typeof recvId === "string") recvRoomInput.value = sanitizeRoom(recvId);
+        if (typeof vcamHint === "string") cfgVcamHint = vcamHint;
+        if (typeof micHint === "string") cfgMicHint = micHint;
+        updateUiState();
+      },
+      getState: () => ({
+        sending: sendActive,
+        receiving: recvActive,
+        sendRoom: currentSendRoom || sanitizeRoom(sendRoomInput.value),
+        recvRoom: currentRecvRoom || sanitizeRoom(recvRoomInput.value),
+        sendState: sendStateText,
+        recvState: recvStateText
+      })
+    };
+
+    btnSend.onclick = () => sendActive ? stopSend(false) : startSend();
+    btnRecv.onclick = () => recvActive ? stopRecv(false) : startRecv();
+    btnStop.onclick = stopAll;
+    window.addEventListener("beforeunload", stopAll);
+
+    // Khởi tạo từ tham số URL (hỗ trợ cả mode=vimix 2 chiều lẫn link ?role=play&room=... cũ)
+    (async () => {
+      let initSend = sanitizeRoom(params.get("send") || "");
+      let initRecv = sanitizeRoom(params.get("recv") || "");
+      if (!initSend && !initRecv && legacyRoom) {
+        if (legacyRole === "play") initRecv = sanitizeRoom(legacyRoom);
+        else initSend = sanitizeRoom(legacyRoom);
+      }
+
+      sendRoomInput.value = initSend;
+      recvRoomInput.value = initRecv;
+
+      const hideToolbar = (params.get("ui") === "0") ||
+                          (isVimixMode && params.get("ui") !== "1") ||
+                          (legacyRole === "play" && params.get("ui") !== "1");
+      if (hideToolbar) toolbar.classList.add("hidden");
+
+      if (!hideToolbar) await ensureDevices(false).catch(() => {});
+
+      const autoRecv = params.get("autorecv") !== "0" && (!!initRecv);
+      const autoSend = params.get("autosend") !== "0" && (!!initSend) && (isVimixMode || legacyRole === "send" || params.get("autosend") === "1");
+
+      if (autoRecv) startRecv(initRecv);
+      if (autoSend) setTimeout(() => startSend(initSend, cfgVcamHint, cfgMicHint), 400);
+      updateUiState();
+    })();
   </script>
 </body>
 </html>
