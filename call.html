@@ -80,11 +80,15 @@
       ]
     };
 
-    // Cấu hình tham số tự động kết nối lại
-    const DISCONNECT_GRACE_MS = 3500;   // Chờ 3.5s khi disconnected trước khi reconnect
-    const HANDSHAKE_TIMEOUT_MS = 10000; // Quá 10s sau bắt tay mà chưa connected -> nối lại
-    const RECV_WATCHDOG_MS = 6000;      // Chu kỳ kiểm tra & gửi lại req ở chiều Nhận
-    const RECV_REQ_COOLDOWN_MS = 3500;  // Chống spam req lên Firebase
+    // Cấu hình tham số tự động kết nối lại & chống đứng hình
+    const DISCONNECT_GRACE_MS = 3500;    // Chờ 3.5s khi disconnected trước khi nối lại
+    const HANDSHAKE_TIMEOUT_MS = 10000;  // Quá 10s sau bắt tay mà chưa connected -> nối lại
+    const RECV_WATCHDOG_MS = 6000;       // Chu kỳ kiểm tra & gửi lại req ở chiều Nhận
+    const RECV_REQ_COOLDOWN_MS = 3500;   // Chống spam req lên Firebase
+    const STATS_GRACE_MS = 4000;         // Thời gian ổn định ban đầu sau khi connected
+    const RECV_STATS_INTERVAL_MS = 2000; // Chu kỳ kiểm tra đứng hình chiều Nhận (3 lần = 6s)
+    const SEND_STATS_INTERVAL_MS = 2500; // Chu kỳ kiểm tra treo luồng chiều Gửi (3 lần = 7.5s)
+    const STALL_MAX_TICKS = 3;
     const RETRY_BASE_MS = 2000;
     const RETRY_MAX_MS = 10000;
 
@@ -135,6 +139,7 @@
     let sendDisconnectTimer = null;
     let sendHandshakeTimer = null;
     let sendRetryTimer = null;
+    let sendStatsTimer = null;
     let sendPublishing = false;
     let sendPendingRepublish = false;
 
@@ -159,12 +164,14 @@
     let recvDisconnectTimer = null;
     let recvHandshakeTimer = null;
     let recvWatchdogTimer = null;
+    let recvStatsTimer = null;
     let lastReqSentAt = 0;
     let lastRecvOfferHandledAt = 0;
 
-    // Trạng thái kết nối Firebase
+    // Trạng thái kết nối Firebase & thiết bị
     let fbConnected = false;
     let fbWasConnected = false;
+    let deviceChangeTimer = null;
 
     function sanitizeRoom(v) {
       return (v || "").trim().replace(/[^a-zA-Z0-9_-]/g, "");
@@ -411,11 +418,13 @@
       if (sendDisconnectTimer) { clearTimeout(sendDisconnectTimer); sendDisconnectTimer = null; }
       if (sendHandshakeTimer) { clearTimeout(sendHandshakeTimer); sendHandshakeTimer = null; }
       if (sendRetryTimer) { clearTimeout(sendRetryTimer); sendRetryTimer = null; }
+      if (sendStatsTimer) { clearInterval(sendStatsTimer); sendStatsTimer = null; }
     }
 
     function clearSendPeerOnly() {
       if (sendDisconnectTimer) { clearTimeout(sendDisconnectTimer); sendDisconnectTimer = null; }
       if (sendHandshakeTimer) { clearTimeout(sendHandshakeTimer); sendHandshakeTimer = null; }
+      if (sendStatsTimer) { clearInterval(sendStatsTimer); sendStatsTimer = null; }
       sendOfferRefs.forEach(r => { try { r.off(); } catch {} });
       sendOfferRefs = [];
       if (sendPc) {
@@ -466,9 +475,79 @@
       };
     }
 
+    function startSendStatsWatchdog(pc, myEpoch) {
+      if (sendStatsTimer) return;
+      const startedAt = Date.now();
+      let lastVideoBytes = -1;
+      let lastVideoFrames = -1;
+      let lastTotalBytes = -1;
+      let frameStallCount = 0;
+      let byteStallCount = 0;
+
+      sendStatsTimer = setInterval(async () => {
+        if (!sendActive || myEpoch !== sendEpoch || sendPc !== pc) {
+          if (sendStatsTimer) { clearInterval(sendStatsTimer); sendStatsTimer = null; }
+          return;
+        }
+        if (!isPcConnected(pc)) return;
+        if (Date.now() - startedAt < STATS_GRACE_MS) return;
+
+        try {
+          const stats = await pc.getStats();
+          if (!sendActive || myEpoch !== sendEpoch || sendPc !== pc) return;
+
+          let hasVideoOut = false;
+          let videoBytes = 0;
+          let videoFrames = 0;
+          let totalBytes = 0;
+
+          stats.forEach(r => {
+            if (r.type === "outbound-rtp" && !r.isRemote) {
+              const b = Number(r.bytesSent || 0);
+              totalBytes += b;
+              if (r.kind === "video" || r.mediaType === "video") {
+                hasVideoOut = true;
+                videoBytes += b;
+                videoFrames += Number(r.framesEncoded || 0);
+              }
+            }
+          });
+
+          if (hasVideoOut) {
+            if (lastVideoFrames >= 0 && videoFrames <= lastVideoFrames) frameStallCount++;
+            else frameStallCount = 0;
+
+            if (lastVideoBytes >= 0 && videoBytes <= lastVideoBytes) byteStallCount++;
+            else byteStallCount = 0;
+
+            lastVideoFrames = videoFrames;
+            lastVideoBytes = videoBytes;
+            lastTotalBytes = totalBytes;
+
+            if (frameStallCount >= STALL_MAX_TICKS) {
+              clearSendPeerOnly();
+              scheduleSendReconnect("nguồn phát đứng hình", true);
+            } else if (byteStallCount >= STALL_MAX_TICKS) {
+              clearSendPeerOnly();
+              scheduleSendReconnect("nghẽn luồng gửi", false);
+            }
+          } else {
+            if (lastTotalBytes >= 0 && totalBytes <= lastTotalBytes) byteStallCount++;
+            else byteStallCount = 0;
+            lastTotalBytes = totalBytes;
+
+            if (byteStallCount >= STALL_MAX_TICKS) {
+              clearSendPeerOnly();
+              scheduleSendReconnect("nghẽn luồng gửi", false);
+            }
+          }
+        } catch {}
+      }, SEND_STATS_INTERVAL_MS);
+    }
+
     function scheduleSendReconnect(reason, fullRestart) {
       if (!sendActive || !currentSendRoom) return;
-      if (sendRetryTimer) return; // Đã lên lịch nối lại
+      if (sendRetryTimer) return;
 
       const delay = Math.min(RETRY_BASE_MS * Math.pow(1.4, Math.min(sendRetryCount, 5)), RETRY_MAX_MS);
       sendRetryCount++;
@@ -540,6 +619,7 @@
             if (sendHandshakeTimer) { clearTimeout(sendHandshakeTimer); sendHandshakeTimer = null; }
             sendStateText = "connected";
             updateUiState();
+            startSendStatsWatchdog(pc, myEpoch);
             return;
           }
 
@@ -548,6 +628,7 @@
 
           if (cs === "failed" || ics === "failed" || cs === "closed") {
             if (sendDisconnectTimer) { clearTimeout(sendDisconnectTimer); sendDisconnectTimer = null; }
+            clearSendPeerOnly();
             scheduleSendReconnect("mất kết nối", false);
           } else if (cs === "disconnected" || ics === "disconnected") {
             if (!sendDisconnectTimer) {
@@ -555,6 +636,7 @@
                 sendDisconnectTimer = null;
                 if (!sendActive || myEpoch !== sendEpoch || sendPc !== pc) return;
                 if (!isPcConnected(pc)) {
+                  clearSendPeerOnly();
                   scheduleSendReconnect("ngắt mạng", false);
                 }
               }, DISCONNECT_GRACE_MS);
@@ -629,12 +711,14 @@
                 sendHandshakeTimer = null;
                 if (!sendActive || myEpoch !== sendEpoch || sendPc !== pc) return;
                 if (!isPcConnected(pc)) {
+                  clearSendPeerOnly();
                   scheduleSendReconnect("quá giờ bắt tay", false);
                 }
               }, HANDSHAKE_TIMEOUT_MS);
             } catch (err) {
               sendStateText = "lỗi answer: " + err.message;
               updateUiState();
+              clearSendPeerOnly();
               scheduleSendReconnect("lỗi answer", false);
             }
           }
@@ -739,7 +823,6 @@
         lastHandledReq = Date.now();
         await publishSendOffer(roomId);
 
-        // Đăng ký lắng nghe yêu cầu nối lại từ đầu Nhận (chỉ gắn 1 lần)
         if (!sendReqRef && sendActive) {
           sendReqRef = db.ref("rooms/" + roomId + "/req");
           sendReqRef.on("value", snap => {
@@ -850,6 +933,7 @@
     function clearRecvPeerOnly() {
       if (recvDisconnectTimer) { clearTimeout(recvDisconnectTimer); recvDisconnectTimer = null; }
       if (recvHandshakeTimer) { clearTimeout(recvHandshakeTimer); recvHandshakeTimer = null; }
+      if (recvStatsTimer) { clearInterval(recvStatsTimer); recvStatsTimer = null; }
       if (recvOfferCandRef) { try { recvOfferCandRef.off(); } catch {} recvOfferCandRef = null; }
       if (recvPc) {
         try {
@@ -876,6 +960,79 @@
       if (stageVideo.srcObject && stageVideo.srcObject !== sendStream) stageVideo.srcObject = null;
       recvStateText = "off";
       if (!silent) updateUiState();
+    }
+
+    function startRecvStatsWatchdog(pc, myEpoch) {
+      if (recvStatsTimer) return;
+      const startedAt = Date.now();
+      let lastVideoBytes = -1;
+      let lastVideoFrames = -1;
+      let lastTotalBytes = -1;
+      let stallCount = 0;
+
+      recvStatsTimer = setInterval(async () => {
+        if (!recvActive || myEpoch !== recvEpoch || recvPc !== pc) {
+          if (recvStatsTimer) { clearInterval(recvStatsTimer); recvStatsTimer = null; }
+          return;
+        }
+        if (!isPcConnected(pc)) return;
+
+        // Nếu thẻ video bị tạm dừng ngầm -> tự phát lại
+        if (stageVideo.srcObject && stageVideo.paused) {
+          stageVideo.play().catch(() => {});
+        }
+
+        if (Date.now() - startedAt < STATS_GRACE_MS) return;
+
+        try {
+          const stats = await pc.getStats();
+          if (!recvActive || myEpoch !== recvEpoch || recvPc !== pc) return;
+
+          let hasVideoIn = false;
+          let videoBytes = 0;
+          let videoFrames = 0;
+          let totalBytes = 0;
+
+          stats.forEach(r => {
+            if (r.type === "inbound-rtp" && !r.isRemote) {
+              const b = Number(r.bytesReceived || 0);
+              totalBytes += b;
+              if (r.kind === "video" || r.mediaType === "video") {
+                hasVideoIn = true;
+                videoBytes += b;
+                videoFrames += Number(r.framesDecoded || 0);
+              }
+            }
+          });
+
+          let progressed = false;
+          if (hasVideoIn) {
+            if (lastVideoFrames < 0) {
+              progressed = (videoFrames > 0 || videoBytes > 0);
+            } else if (videoFrames > lastVideoFrames) {
+              progressed = true;
+            } else if (videoFrames === 0 && videoBytes > lastVideoBytes) {
+              progressed = true;
+            }
+            lastVideoFrames = videoFrames;
+            lastVideoBytes = videoBytes;
+            lastTotalBytes = totalBytes;
+          } else {
+            progressed = (lastTotalBytes >= 0) ? (totalBytes > lastTotalBytes) : (totalBytes > 0);
+            lastTotalBytes = totalBytes;
+          }
+
+          if (progressed) {
+            stallCount = 0;
+          } else {
+            stallCount++;
+            if (stallCount >= STALL_MAX_TICKS) {
+              clearRecvPeerOnly();
+              requestNewOffer("đứng hình/mất gói", true);
+            }
+          }
+        } catch {}
+      }, RECV_STATS_INTERVAL_MS);
     }
 
     function requestNewOffer(reason, force) {
@@ -940,7 +1097,6 @@
         if (!navigator.onLine) return;
         if (isPcConnected(recvPc)) return;
 
-        // Tránh spam req ngay khi vừa nhận offer mới chưa quá 8 giây
         const sinceOffer = Date.now() - lastRecvOfferHandledAt;
         if (lastRecvOfferHandledAt > 0 && sinceOffer < 8000 && recvPc &&
             (recvPc.connectionState === "new" || recvPc.connectionState === "connecting")) {
@@ -991,6 +1147,7 @@
               };
               e.track.onended = () => {
                 if (!recvActive || myEpoch !== recvEpoch || recvPc !== pc) return;
+                clearRecvPeerOnly();
                 requestNewOffer("luồng phát kết thúc");
               };
             }
@@ -1009,6 +1166,7 @@
               if (recvHandshakeTimer) { clearTimeout(recvHandshakeTimer); recvHandshakeTimer = null; }
               recvStateText = "connected";
               updateUiState();
+              startRecvStatsWatchdog(pc, myEpoch);
               return;
             }
 
@@ -1088,11 +1246,12 @@
       return true;
     }
 
-    // ==================== GIÁM SÁT MẠNG & FIREBASE ====================
+    // ==================== GIÁM SÁT MẠNG, FIREBASE & THIẾT BỊ ====================
 
     function recoverUnhealthyLinks(reason) {
       if (sendActive && currentSendRoom && !isPcConnected(sendPc)) {
         sendRetryCount = 0;
+        if (sendRetryTimer) { clearTimeout(sendRetryTimer); sendRetryTimer = null; }
         scheduleSendReconnect(reason, !isSendStreamHealthy());
       }
       if (recvActive && currentRecvRoom && !isPcConnected(recvPc)) {
@@ -1124,6 +1283,23 @@
       if (recvActive) recvStateText = "mất mạng, chờ...";
       updateUiState();
     });
+
+    if (navigator.mediaDevices && navigator.mediaDevices.addEventListener) {
+      navigator.mediaDevices.addEventListener("devicechange", () => {
+        if (deviceChangeTimer) clearTimeout(deviceChangeTimer);
+        deviceChangeTimer = setTimeout(async () => {
+          deviceChangeTimer = null;
+          await ensureDevices(false, false).catch(() => {});
+          updateUiState();
+          // Nếu đang bật Gửi mà mất nguồn camera (hoặc đang đợi VIMIX Video bật) -> bắt lại ngay
+          if (sendActive && currentSendRoom && !isSendStreamHealthy()) {
+            sendRetryCount = 0;
+            if (sendRetryTimer) { clearTimeout(sendRetryTimer); sendRetryTimer = null; }
+            initSendMediaAndPublish(currentSendRoom).catch(() => {});
+          }
+        }, 500);
+      });
+    }
 
     function stopAll() {
       stopSend(true);
