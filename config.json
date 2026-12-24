@@ -1,0 +1,5 @@
+{
+  "srtPushPrefix": "srt://try.antmedia.io:4200?streamid=live/",
+  "playPrefix": "https://try.antmedia.io/live/play.html?name=",
+  "playSuffix": "&playOrder=webrtc"
+}
